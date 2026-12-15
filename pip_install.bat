@@ -54,7 +54,7 @@ for %%M in (%MIRRORS%) do (
 echo.
 echo [pip] all mirrors failed. Things to try:
 echo        1) pick a mirror manually:  set MOSAIC_PIP_MIRROR=https://pypi.tuna.tsinghua.edu.cn/simple
-echo        2) behind a proxy:          set HTTP_PROXY=http://127.0.0.1:7890  set HTTPS_PROXY=http://127.0.0.1:7890
+echo        2) behind a proxy:          set HTTP_PROXY=http://127.0.0.1:7070  set HTTPS_PROXY=http://127.0.0.1:7070
 echo        3) offline wheels:          python -m pip install --no-index --find-links=.\wheels %*
 echo        4) install by hand:         %PYTHON% -m pip install %* -i https://pypi.tuna.tsinghua.edu.cn/simple
 exit /b 1

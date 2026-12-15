@@ -200,11 +200,30 @@ class ExportSettings:
     extra: list[str] = field(default_factory=list)
 
 
+def is_writable_dir(directory: str | Path) -> bool:
+    """目录能不能真正写入（只判断是否存在不够，受限环境/只读目录下会创建失败）。"""
+    d = Path(directory)
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        probe = d / f".mosaic-write-test-{os.getpid()}"
+        probe.write_bytes(b"0")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
 def default_output(project: Project) -> str:
     if project.has_video:
         p = Path(project.video_path)
-        return str(p.with_name(f"{p.stem}_blurred.mp4"))
-    return str(Path.cwd() / "output.mp4")
+        if is_writable_dir(p.parent):
+            return str(p.with_name(f"{p.stem}_blurred.mp4"))
+        # 视频所在目录不可写（只读盘 / 受限环境）时，退回程序目录下的 output
+        fallback = app_dir() / "output"
+        is_writable_dir(fallback)
+        return str(fallback / f"{p.stem}_blurred.mp4")
+    base = app_dir() / "output"
+    return str(base / "output.mp4")
 
 
 def build_command(s: ExportSettings, project: Project, out_path: str) -> list[str]:
@@ -213,9 +232,18 @@ def build_command(s: ExportSettings, project: Project, out_path: str) -> list[st
 
     blurs = [c for c in project.blurs if c.enabled and c.end - c.start > 0.01]
     images = [c for c in project.images if c.enabled and c.path and c.end - c.start > 0.01]
-    for im in images:
+    # 同一个图片文件被多个片段引用（比如对齐检测结果后批量生成的遮挡）时只开一路输入，
+    # 在滤镜里用 split 分发给各个片段。重复开十几路 -loop 1 输入会让滤镜图疯狂缓冲
+    # （内存涨到十几 GB、输出卡在第一帧），是之前「导出不动」的根因。
+    image_index: dict[str, int] = {}
+    image_users: dict[str, list[int]] = {}
+    for j, im in enumerate(images):
+        if im.path not in image_index:
+            image_index[im.path] = len(image_index) + 1
+        image_users.setdefault(im.path, []).append(j)
+    for path in image_index:
         args += ["-loop", "1", "-framerate", f"{project.fps or 30.0:.6f}",
-                 "-t", f"{max(project.duration, 0.1):.3f}", "-i", im.path]
+                 "-t", f"{max(project.duration, 0.1):.3f}", "-i", path]
 
     parts: list[str] = []
     cur = "0:v"
@@ -228,18 +256,24 @@ def build_command(s: ExportSettings, project: Project, out_path: str) -> list[st
             f"[{cur}]gblur=sigma={max(0.1, float(b.radius)):.2f}:"
             f"enable='between(t,{b.start:.3f},{b.end:.3f})'[{out}]")
         cur = out
-    for j, im in enumerate(images):
-        idx = j + 1
-        base_h = s.height or project.height or 720
-        th = int(round(base_h * float(im.scale)))
-        th = max(2, th - th % 2)
-        parts.append(f"[{idx}:v]format=rgba,scale=-2:{th},"
-                     f"colorchannelmixer=aa={max(0.0, min(1.0, im.opacity)):.3f}[im{j}]")
-        out = f"vo{j}"
-        parts.append(
-            f"[{cur}][im{j}]overlay=x=(W-w)*{im.x:.4f}:y=(H-h)*{im.y:.4f}:"
-            f"enable='between(t,{im.start:.3f},{im.end:.3f})'[{out}]")
-        cur = out
+    for path, idx in image_index.items():
+        users = image_users[path]
+        if len(users) > 1:
+            outs = "".join(f"[imsrc{idx}_{j}]" for j in users)
+            parts.append(f"[{idx}:v]split={len(users)}{outs}")
+        for j in users:
+            im = images[j]
+            src = f"imsrc{idx}_{j}" if len(users) > 1 else f"{idx}:v"
+            base_h = s.height or project.height or 720
+            th = int(round(base_h * float(im.scale)))
+            th = max(2, th - th % 2)
+            parts.append(f"[{src}]format=rgba,scale=-2:{th},"
+                         f"colorchannelmixer=aa={max(0.0, min(1.0, im.opacity)):.3f}[im{j}]")
+            out = f"vo{j}"
+            parts.append(
+                f"[{cur}][im{j}]overlay=x=(W-w)*{im.x:.4f}:y=(H-h)*{im.y:.4f}:"
+                f"enable='between(t,{im.start:.3f},{im.end:.3f})'[{out}]")
+            cur = out
     if cur != "vout":
         parts.append(f"[{cur}]null[vout]")
 

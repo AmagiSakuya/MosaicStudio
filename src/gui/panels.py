@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QSpinBox, QVBoxLayout, QWidget,
 )
 
+from ..paths import app_dir
 from . import exporter, icons, theme
 from .exporter import ExportSettings
 from .model import BlurClip, Clip, ImageClip, MediaAsset, Project, fmt_short, fmt_tc
@@ -884,7 +885,8 @@ class ExportDialog(QDialog):
         stored = settings_store.get("last_output") or ""
         default_out = exporter.default_output(project)
         stem = Path(project.video_path).stem if project.video_path else ""
-        out_path = stored if (stored and stem and Path(stored).stem.startswith(stem)) else default_out
+        out_path = stored if (stored and stem and Path(stored).stem.startswith(stem)
+                              and exporter.is_writable_dir(Path(stored).parent)) else default_out
         self.out_edit = QLineEdit(out_path)
         self.out_edit.setCursorPosition(0)
         btn_browse = QPushButton("浏览…")
@@ -1090,11 +1092,18 @@ class ExportDialog(QDialog):
         if not out:
             QMessageBox.warning(self, "导出", "请先选择输出文件路径")
             return
-        try:
-            Path(out).parent.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            QMessageBox.warning(self, "导出", f"输出目录不可用：{exc}")
+        parent = Path(out).parent
+        if not exporter.is_writable_dir(parent):
+            fallback = app_dir() / "output"
+            QMessageBox.warning(
+                self, "导出",
+                f"没有写入权限：\n{parent}\n\n"
+                "目标目录当前不可写（常见原因：程序运行在受限环境/沙箱里、目录只读，"
+                "或需要管理员权限）。\n"
+                f"可以把输出文件改到下面的目录再试：\n{fallback}\n\n"
+                "或者从资源管理器直接启动程序（run_gui.bat / MosaicStudio.exe）。")
             return
+        self._last_err = ""
 
         s = self._settings()
         self.store.update({"last_output": out, "encoder": s.encoder, "quality": s.quality,
@@ -1107,7 +1116,7 @@ class ExportDialog(QDialog):
             cmd = exporter.build_command(s, self.project, out)
             self.job = exporter.ExportJob(cmd, self.project.duration, self)
             self.job.progress.connect(self._on_progress)
-            self.job.logLine.connect(lambda line: self.lbl_status.setText(line[:120]))
+            self.job.logLine.connect(self._on_logline)
             self.job.finished_ok.connect(self._on_done)
             self.job.failed.connect(self._on_fail)
             self.job.start()
@@ -1133,6 +1142,10 @@ class ExportDialog(QDialog):
         self.progress.setValue(int(max(0.0, min(1.0, frac)) * 1000))
         self.lbl_status.setText(text)
 
+    def _on_logline(self, line: str) -> None:
+        self._last_err = line.strip()
+        self.lbl_status.setText(line[:120])
+
     def _on_done(self, path: str) -> None:
         self._busy(False)
         self.progress.setValue(1000)
@@ -1142,7 +1155,15 @@ class ExportDialog(QDialog):
 
     def _on_fail(self, msg: str) -> None:
         self._busy(False)
-        self.lbl_status.setText(f"失败：{msg}")
+        detail = getattr(self, "_last_err", "")
+        if "Permission denied" in detail or "Permission denied" in msg:
+            detail = "输出文件没有写入权限"
+        elif "No capable devices found" in detail:
+            detail = "显卡编码器不可用，请改用 x264 / x265"
+        text = f"失败：{msg}"
+        if detail:
+            text += f" · {detail[:100]}"
+        self.lbl_status.setText(text)
         self.progress.setValue(0)
 
     def _open_folder(self) -> None:
